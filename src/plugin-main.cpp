@@ -30,6 +30,105 @@ struct rs_filter {
 	ComPtr<ID3D11RenderTargetView> out_rtv;
 };
 
+// ---- Save/restore D3D11 pipeline state around librashader --------------
+// OBS caches D3D11 state and doesn't know librashader changed it, so we put
+// everything back exactly as we found it.
+
+template<typename T> static void rel(T *&p)
+{
+	if (p) {
+		p->Release();
+		p = nullptr;
+	}
+}
+
+struct d3d_saved_state {
+	UINT nvp = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+	D3D11_VIEWPORT vps[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
+	UINT nsr = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+	D3D11_RECT srs[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
+	ID3D11RasterizerState *rs = nullptr;
+	ID3D11BlendState *bs = nullptr;
+	FLOAT bf[4] = {};
+	UINT sm = 0;
+	ID3D11DepthStencilState *dss = nullptr;
+	UINT sref = 0;
+	ID3D11RenderTargetView *rtv[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+	ID3D11DepthStencilView *dsv = nullptr;
+	ID3D11InputLayout *il = nullptr;
+	D3D11_PRIMITIVE_TOPOLOGY topo = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
+	ID3D11VertexShader *vs = nullptr;
+	ID3D11PixelShader *ps = nullptr;
+	ID3D11Buffer *vb[4] = {};
+	UINT vbs[4] = {}, vbo[4] = {};
+	ID3D11Buffer *ib = nullptr;
+	DXGI_FORMAT ibf = DXGI_FORMAT_UNKNOWN;
+	UINT ibo = 0;
+	ID3D11Buffer *vcb[4] = {};
+	ID3D11Buffer *pcb[4] = {};
+	ID3D11ShaderResourceView *psrv[8] = {};
+	ID3D11SamplerState *psam[4] = {};
+
+	void capture(ID3D11DeviceContext *c)
+	{
+		c->RSGetViewports(&nvp, vps);
+		c->RSGetScissorRects(&nsr, srs);
+		c->RSGetState(&rs);
+		c->OMGetBlendState(&bs, bf, &sm);
+		c->OMGetDepthStencilState(&dss, &sref);
+		c->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtv, &dsv);
+		c->IAGetInputLayout(&il);
+		c->IAGetPrimitiveTopology(&topo);
+		c->VSGetShader(&vs, nullptr, nullptr);
+		c->PSGetShader(&ps, nullptr, nullptr);
+		c->IAGetVertexBuffers(0, 4, vb, vbs, vbo);
+		c->IAGetIndexBuffer(&ib, &ibf, &ibo);
+		c->VSGetConstantBuffers(0, 4, vcb);
+		c->PSGetConstantBuffers(0, 4, pcb);
+		c->PSGetShaderResources(0, 8, psrv);
+		c->PSGetSamplers(0, 4, psam);
+	}
+
+	void restore(ID3D11DeviceContext *c)
+	{
+		// Unbind our output first so nothing is bound as input and output together
+		ID3D11ShaderResourceView *null_srv[8] = {};
+		c->PSSetShaderResources(0, 8, null_srv);
+
+		c->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtv, dsv);
+		c->RSSetViewports(nvp, vps);
+		c->RSSetScissorRects(nsr, srs);
+		c->RSSetState(rs);
+		c->OMSetBlendState(bs, bf, sm);
+		c->OMSetDepthStencilState(dss, sref);
+		c->IASetInputLayout(il);
+		c->IASetPrimitiveTopology(topo);
+		c->VSSetShader(vs, nullptr, 0);
+		c->PSSetShader(ps, nullptr, 0);
+		c->IASetVertexBuffers(0, 4, vb, vbs, vbo);
+		c->IASetIndexBuffer(ib, ibf, ibo);
+		c->VSSetConstantBuffers(0, 4, vcb);
+		c->PSSetConstantBuffers(0, 4, pcb);
+		c->PSSetShaderResources(0, 8, psrv);
+		c->PSSetSamplers(0, 4, psam);
+
+		rel(rs);
+		rel(bs);
+		rel(dss);
+		rel(dsv);
+		rel(il);
+		rel(vs);
+		rel(ps);
+		rel(ib);
+		for (auto &p : rtv) rel(p);
+		for (auto &p : vb) rel(p);
+		for (auto &p : vcb) rel(p);
+		for (auto &p : pcb) rel(p);
+		for (auto &p : psrv) rel(p);
+		for (auto &p : psam) rel(p);
+	}
+};
+
 // ---- SEH-protected wrappers (no C++ objects with destructors in here) ----
 
 static bool seh_create_chain(rs_filter *f, ID3D11Device *dev, const char *path)
@@ -126,6 +225,15 @@ static void rs_destroy(void *data)
 	delete f;
 }
 
+static bool make_srv(ID3D11Device *dev, ID3D11Texture2D *tex, ID3D11ShaderResourceView **out)
+{
+	D3D11_SHADER_RESOURCE_VIEW_DESC d = {};
+	d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	d.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+	d.Texture2D.MipLevels = 1;
+	return SUCCEEDED(dev->CreateShaderResourceView(tex, &d, out));
+}
+
 static bool build(rs_filter *f, uint32_t w, uint32_t h)
 {
 	free_chain(f);
@@ -153,18 +261,16 @@ static bool build(rs_filter *f, uint32_t w, uint32_t h)
 		blog(LOG_WARNING, "[librashader] could not get D3D11 textures from OBS");
 		return false;
 	}
-	D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc = {};
-srv_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-srv_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-srv_desc.Texture2D.MipLevels = 1;
-D3D11_RENDER_TARGET_VIEW_DESC rtv_desc = {};
-rtv_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-rtv_desc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
-D3D11_TEXTURE2D_DESC td = {};
-in_tex->GetDesc(&td);
-blog(LOG_INFO, "[librashader] input tex %ux%u fmt %d, source %ux%u", td.Width, td.Height, (int)td.Format, w, h);	
-HRESULT hr1 = dev->CreateShaderResourceView(in_tex, &srv_desc, f->in_srv.GetAddressOf());
-HRESULT hr2 = dev->CreateRenderTargetView(out_tex, &rtv_desc, f->out_rtv.GetAddressOf());
+
+	D3D11_TEXTURE2D_DESC td = {};
+	in_tex->GetDesc(&td);
+	blog(LOG_INFO, "[librashader] input tex %ux%u fmt %d, source %ux%u", td.Width, td.Height, (int)td.Format, w, h);
+
+	D3D11_RENDER_TARGET_VIEW_DESC rtv_desc = {};
+	rtv_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	rtv_desc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+	HRESULT hr1 = make_srv(dev, in_tex, f->in_srv.GetAddressOf()) ? S_OK : E_FAIL;
+	HRESULT hr2 = dev->CreateRenderTargetView(out_tex, &rtv_desc, f->out_rtv.GetAddressOf());
 	if (FAILED(hr1) || FAILED(hr2) || !f->in_srv || !f->out_rtv) {
 		blog(LOG_WARNING, "[librashader] SRV/RTV creation failed (%08lx, %08lx)", (unsigned long)hr1,
 		     (unsigned long)hr2);
@@ -213,17 +319,18 @@ static void rs_render(void *data, gs_effect_t *)
 	auto *in_tex = (ID3D11Texture2D *)gs_texture_get_obj(gs_texrender_get_texture(f->in_tr));
 	auto *dev = (ID3D11Device *)gs_get_device_obj();
 	f->in_srv.Reset();
-	D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc = {};
-srv_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-srv_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-srv_desc.Texture2D.MipLevels = 1;
-dev->CreateShaderResourceView(in_tex, &srv_desc, f->in_srv.GetAddressOf());
-	// 2) Run the shader chain
+	make_srv(dev, in_tex, f->in_srv.GetAddressOf());
+
+	// 2) Run the shader chain, saving and restoring OBS's D3D11 state around it
 	ComPtr<ID3D11DeviceContext> ctx;
 	dev->GetImmediateContext(ctx.GetAddressOf());
 
 	libra_viewport_t vp = {0.0f, 0.0f, w, h};
-	if (!seh_frame(f, ctx.Get(), f->in_srv.Get(), f->out_rtv.Get(), &vp)) {
+	d3d_saved_state st;
+	st.capture(ctx.Get());
+	bool ok = seh_frame(f, ctx.Get(), f->in_srv.Get(), f->out_rtv.Get(), &vp);
+	st.restore(ctx.Get());
+	if (!ok) {
 		f->broken = true;
 		obs_source_skip_video_filter(f->src);
 		return;
@@ -276,3 +383,4 @@ bool obs_module_load(void)
 	obs_register_source(&rs_info);
 	return true;
 }
+
