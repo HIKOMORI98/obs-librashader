@@ -158,7 +158,13 @@ static obs_source_info rs_info = {};
 
 bool obs_module_load(void)
 {
-	g_libra = librashader_load_instance();
+	const char *mod_path = obs_get_module_binary_path(obs_current_module());
+std::string dll_path = mod_path ? mod_path : "";
+size_t slash = dll_path.find_last_of("/\\");
+dll_path = (slash == std::string::npos ? "" : dll_path.substr(0, slash + 1)) + "librashader.dll";
+if (!LoadLibraryA(dll_path.c_str()))
+	blog(LOG_ERROR, "[librashader] LoadLibrary failed (%lu) for %s", GetLastError(), dll_path.c_str());
+g_libra = librashader_load_instance();
 	if (!g_libra.instance_loaded) {
 		blog(LOG_ERROR, "[librashader] librashader.dll not found next to the plugin");
 		return false;
