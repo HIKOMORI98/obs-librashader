@@ -160,6 +160,9 @@ srv_desc.Texture2D.MipLevels = 1;
 D3D11_RENDER_TARGET_VIEW_DESC rtv_desc = {};
 rtv_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
 rtv_desc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+D3D11_TEXTURE2D_DESC td = {};
+in_tex->GetDesc(&td);
+blog(LOG_INFO, "[librashader] input tex %ux%u fmt %d, source %ux%u", td.Width, td.Height, (int)td.Format, w, h);	
 HRESULT hr1 = dev->CreateShaderResourceView(in_tex, &srv_desc, f->in_srv.GetAddressOf());
 HRESULT hr2 = dev->CreateRenderTargetView(out_tex, &rtv_desc, f->out_rtv.GetAddressOf());
 	if (FAILED(hr1) || FAILED(hr2) || !f->in_srv || !f->out_rtv) {
