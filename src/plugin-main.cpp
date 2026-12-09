@@ -153,8 +153,15 @@ static bool build(rs_filter *f, uint32_t w, uint32_t h)
 		blog(LOG_WARNING, "[librashader] could not get D3D11 textures from OBS");
 		return false;
 	}
-	HRESULT hr1 = dev->CreateShaderResourceView(in_tex, nullptr, f->in_srv.GetAddressOf());
-	HRESULT hr2 = dev->CreateRenderTargetView(out_tex, nullptr, f->out_rtv.GetAddressOf());
+	D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc = {};
+srv_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+srv_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+srv_desc.Texture2D.MipLevels = 1;
+D3D11_RENDER_TARGET_VIEW_DESC rtv_desc = {};
+rtv_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+rtv_desc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+HRESULT hr1 = dev->CreateShaderResourceView(in_tex, &srv_desc, f->in_srv.GetAddressOf());
+HRESULT hr2 = dev->CreateRenderTargetView(out_tex, &rtv_desc, f->out_rtv.GetAddressOf());
 	if (FAILED(hr1) || FAILED(hr2) || !f->in_srv || !f->out_rtv) {
 		blog(LOG_WARNING, "[librashader] SRV/RTV creation failed (%08lx, %08lx)", (unsigned long)hr1,
 		     (unsigned long)hr2);
@@ -203,8 +210,11 @@ static void rs_render(void *data, gs_effect_t *)
 	auto *in_tex = (ID3D11Texture2D *)gs_texture_get_obj(gs_texrender_get_texture(f->in_tr));
 	auto *dev = (ID3D11Device *)gs_get_device_obj();
 	f->in_srv.Reset();
-	dev->CreateShaderResourceView(in_tex, nullptr, f->in_srv.GetAddressOf());
-
+	D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc = {};
+srv_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+srv_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+srv_desc.Texture2D.MipLevels = 1;
+dev->CreateShaderResourceView(in_tex, &srv_desc, f->in_srv.GetAddressOf());
 	// 2) Run the shader chain
 	ComPtr<ID3D11DeviceContext> ctx;
 	dev->GetImmediateContext(ctx.GetAddressOf());
