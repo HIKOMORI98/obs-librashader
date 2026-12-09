@@ -1,0 +1,18 @@
+name: Build librashader
+on: workflow_dispatch
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: SnowflakePowered/librashader
+          ref: librashader-v0.12.1
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@nightly
+      - run: cargo run -p librashader-build-script -- --profile optimized
+      - uses: actions/upload-artifact@v4
+        with:
+          name: librashader-dll
+          path: target/*/librashader.dll
+          if-no-files-found: error
