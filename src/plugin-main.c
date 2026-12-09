@@ -1,34 +1,182 @@
-/*
-Plugin Name
-Copyright (C) <Year> <Developer> <Email Address>
-
-This program is free software; you can redistribute it and/or modify
-it under the terms of the GNU General Public License as published by
-the Free Software Foundation; either version 2 of the License, or
-(at your option) any later version.
-
-This program is distributed in the hope that it will be useful,
-but WITHOUT ANY WARRANTY; without even the implied warranty of
-MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-GNU General Public License for more details.
-
-You should have received a copy of the GNU General Public License along
-with this program. If not, see <https://www.gnu.org/licenses/>
-*/
-
+// OBS video filter: run RetroArch .slangp presets via librashader (D3D11).
 #include <obs-module.h>
-#include <plugin-support.h>
+#include <graphics/graphics.h>
+#include <d3d11.h>
+#include <wrl/client.h>
+#include <string>
+
+#define LIBRA_RUNTIME_D3D11
+#include "librashader_ld.h"   // header-only loader; loads librashader.dll at runtime
+
+using Microsoft::WRL::ComPtr;
 
 OBS_DECLARE_MODULE()
-OBS_MODULE_USE_DEFAULT_LOCALE(PLUGIN_NAME, "en-US")
+OBS_MODULE_USE_DEFAULT_LOCALE("obs-librashader", "en-US")
 
-bool obs_module_load(void)
+static libra_instance_t g_libra;
+
+struct rs_filter {
+	obs_source_t *src;
+	std::string preset_path;
+	bool reload = true;
+	libra_shader_preset_t preset = nullptr;
+	libra_d3d11_filter_chain_t chain = nullptr;
+	gs_texrender_t *in_tr = nullptr, *out_tr = nullptr;
+	uint32_t w = 0, h = 0;
+	uint64_t frame = 0;
+	ComPtr<ID3D11ShaderResourceView> in_srv;
+	ComPtr<ID3D11RenderTargetView> out_rtv;
+};
+
+static void free_chain(rs_filter *f)
 {
-	obs_log(LOG_INFO, "plugin loaded successfully (version %s)", PLUGIN_VERSION);
+	if (f->chain) g_libra.d3d11_filter_chain_free(&f->chain);
+	if (f->preset) g_libra.preset_free(&f->preset);
+	f->chain = nullptr; f->preset = nullptr;
+}
+
+static const char *rs_name(void *) { return "RetroArch Shader (librashader)"; }
+
+static void rs_update(void *data, obs_data_t *s)
+{
+	auto *f = (rs_filter *)data;
+	f->preset_path = obs_data_get_string(s, "preset");
+	f->reload = true;
+}
+
+static obs_properties_t *rs_props(void *)
+{
+	obs_properties_t *p = obs_properties_create();
+	obs_properties_add_path(p, "preset", "Preset (.slangp)", OBS_PATH_FILE,
+				"Slang preset (*.slangp)", nullptr);
+	return p;
+}
+
+static void *rs_create(obs_data_t *s, obs_source_t *src)
+{
+	auto *f = new rs_filter();
+	f->src = src;
+	rs_update(f, s);
+	return f;
+}
+
+static void rs_destroy(void *data)
+{
+	auto *f = (rs_filter *)data;
+	obs_enter_graphics();
+	free_chain(f);
+	gs_texrender_destroy(f->in_tr);
+	gs_texrender_destroy(f->out_tr);
+	obs_leave_graphics();
+	delete f;
+}
+
+static bool build(rs_filter *f, uint32_t w, uint32_t h)
+{
+	free_chain(f);
+	f->in_srv.Reset(); f->out_rtv.Reset();
+	gs_texrender_destroy(f->in_tr);
+	gs_texrender_destroy(f->out_tr);
+	f->in_tr = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
+	f->out_tr = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
+	f->w = w; f->h = h; f->frame = 0;
+
+	auto *dev = (ID3D11Device *)gs_get_device_obj();
+
+	// Make sure both render targets have real textures
+	for (gs_texrender_t *tr : {f->in_tr, f->out_tr}) {
+		gs_texrender_reset(tr);
+		if (gs_texrender_begin(tr, w, h)) gs_texrender_end(tr);
+	}
+	auto *in_tex = (ID3D11Texture2D *)gs_texture_get_obj(gs_texrender_get_texture(f->in_tr));
+	auto *out_tex = (ID3D11Texture2D *)gs_texture_get_obj(gs_texrender_get_texture(f->out_tr));
+	if (!in_tex || !out_tex) return false;
+	dev->CreateShaderResourceView(in_tex, nullptr, f->in_srv.GetAddressOf());
+	dev->CreateRenderTargetView(out_tex, nullptr, f->out_rtv.GetAddressOf());
+
+	if (f->preset_path.empty()) return false;
+	if (g_libra.preset_create(f->preset_path.c_str(), &f->preset) != NULL) {
+		blog(LOG_WARNING, "[librashader] failed to load preset");
+		f->preset = nullptr;
+		return false;
+	}
+	if (g_libra.d3d11_filter_chain_create(&f->preset, nullptr, dev, &f->chain) != NULL) {
+		blog(LOG_WARNING, "[librashader] failed to create filter chain");
+		f->chain = nullptr;
+		return false;
+	}
 	return true;
 }
 
-void obs_module_unload(void)
+static void rs_render(void *data, gs_effect_t *)
 {
-	obs_log(LOG_INFO, "plugin unloaded");
+	auto *f = (rs_filter *)data;
+	obs_source_t *target = obs_filter_get_target(f->src);
+	uint32_t w = obs_source_get_base_width(target);
+	uint32_t h = obs_source_get_base_height(target);
+	if (!w || !h) { obs_source_skip_video_filter(f->src); return; }
+
+	if (f->reload || w != f->w || h != f->h) {
+		f->reload = false;
+		if (!build(f, w, h)) { obs_source_skip_video_filter(f->src); return; }
+	}
+	if (!f->chain) { obs_source_skip_video_filter(f->src); return; }
+
+	// 1) Render the source into our input texture
+	gs_texrender_reset(f->in_tr);
+	if (gs_texrender_begin(f->in_tr, w, h)) {
+		vec4 clear; vec4_zero(&clear);
+		gs_clear(GS_CLEAR_COLOR, &clear, 0.0f, 0);
+		gs_ortho(0.0f, (float)w, 0.0f, (float)h, -100.0f, 100.0f);
+		obs_source_video_render(target);
+		gs_texrender_end(f->in_tr);
+	}
+	// texrender may swap its texture; refresh the SRV each frame
+	auto *in_tex = (ID3D11Texture2D *)gs_texture_get_obj(gs_texrender_get_texture(f->in_tr));
+	auto *dev = (ID3D11Device *)gs_get_device_obj();
+	f->in_srv.Reset();
+	dev->CreateShaderResourceView(in_tex, nullptr, f->in_srv.GetAddressOf());
+
+	// 2) Run the shader chain
+	ComPtr<ID3D11DeviceContext> ctx;
+	dev->GetImmediateContext(ctx.GetAddressOf());
+
+	libra_source_image_d3d11_t image = {f->in_srv.Get(), w, h};
+	libra_output_image_d3d11_t out = {f->out_rtv.Get(), w, h};   // CHECK: field layout vs your header
+	libra_viewport_t vp = {0.0f, 0.0f, w, h};
+	g_libra.d3d11_filter_chain_frame(&f->chain, ctx.Get(), f->frame++, image, vp, out, nullptr, nullptr);
+
+	// 3) Draw the result back into OBS
+	gs_effect_t *eff = obs_get_base_effect(OBS_EFFECT_DEFAULT);
+	gs_eparam_t *img = gs_effect_get_param_by_name(eff, "image");
+	gs_effect_set_texture(img, gs_texrender_get_texture(f->out_tr));
+	while (gs_effect_loop(eff, "Draw"))
+		gs_draw_sprite(nullptr, 0, w, h);
+}
+
+static uint32_t rs_w(void *d) { return obs_source_get_base_width(obs_filter_get_target(((rs_filter *)d)->src)); }
+static uint32_t rs_h(void *d) { return obs_source_get_base_height(obs_filter_get_target(((rs_filter *)d)->src)); }
+
+static obs_source_info rs_info = {};
+
+bool obs_module_load(void)
+{
+	g_libra = librashader_load_instance();
+	if (!g_libra.instance_loaded) {
+		blog(LOG_ERROR, "[librashader] librashader.dll not found next to the plugin");
+		return false;
+	}
+	rs_info.id = "librashader_filter";
+	rs_info.type = OBS_SOURCE_TYPE_FILTER;
+	rs_info.output_flags = OBS_SOURCE_VIDEO;
+	rs_info.get_name = rs_name;
+	rs_info.create = rs_create;
+	rs_info.destroy = rs_destroy;
+	rs_info.update = rs_update;
+	rs_info.get_properties = rs_props;
+	rs_info.video_render = rs_render;
+	rs_info.get_width = rs_w;
+	rs_info.get_height = rs_h;
+	obs_register_source(&rs_info);
+	return true;
 }
