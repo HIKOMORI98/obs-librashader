@@ -100,7 +100,7 @@ static bool build(rs_filter *f, uint32_t w, uint32_t h)
 		f->preset = nullptr;
 		return false;
 	}
-	if (g_libra.d3d11_filter_chain_create(&f->preset, nullptr, dev, &f->chain) != NULL) {
+	if (g_libra.d3d11_filter_chain_create(&f->preset, dev, nullptr, &f->chain) != NULL) {
 		blog(LOG_WARNING, "[librashader] failed to create filter chain");
 		f->chain = nullptr;
 		return false;
@@ -141,11 +141,8 @@ static void rs_render(void *data, gs_effect_t *)
 	ComPtr<ID3D11DeviceContext> ctx;
 	dev->GetImmediateContext(ctx.GetAddressOf());
 
-	libra_source_image_d3d11_t image = {f->in_srv.Get(), w, h};
-	libra_output_image_d3d11_t out = {f->out_rtv.Get(), w, h};   // CHECK: field layout vs your header
 	libra_viewport_t vp = {0.0f, 0.0f, w, h};
-	g_libra.d3d11_filter_chain_frame(&f->chain, ctx.Get(), f->frame++, image, vp, out, nullptr, nullptr);
-
+g_libra.d3d11_filter_chain_frame(&f->chain, ctx.Get(), f->frame++, f->in_srv.Get(), vp, f->out_rtv.Get(), nullptr, nullptr);
 	// 3) Draw the result back into OBS
 	gs_effect_t *eff = obs_get_base_effect(OBS_EFFECT_DEFAULT);
 	gs_eparam_t *img = gs_effect_get_param_by_name(eff, "image");
