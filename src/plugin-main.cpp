@@ -142,7 +142,7 @@ static void rs_render(void *data, gs_effect_t *)
 	dev->GetImmediateContext(ctx.GetAddressOf());
 
 	libra_viewport_t vp = {0.0f, 0.0f, w, h};
-g_libra.d3d11_filter_chain_frame(&f->chain, ctx.Get(), f->frame++, f->in_srv.Get(), vp, f->out_rtv.Get(), nullptr, nullptr);
+g_libra.d3d11_filter_chain_frame(&f->chain, ctx.Get(), f->frame++, f->in_srv.Get(), f->out_rtv.Get(), &vp, nullptr, nullptr);
 	// 3) Draw the result back into OBS
 	gs_effect_t *eff = obs_get_base_effect(OBS_EFFECT_DEFAULT);
 	gs_eparam_t *img = gs_effect_get_param_by_name(eff, "image");
