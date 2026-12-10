@@ -29,6 +29,10 @@ struct rs_filter {
 	libra_d3d11_filter_chain_t chain = nullptr;
 	gs_texrender_t *in_tr = nullptr, *out_tr = nullptr;
 	uint32_t w = 0, h = 0;
+	uint32_t in_w = 0, in_h = 0; // size fed to the shader (after pixel-size downscale)
+	float pixel = 1.0f;
+	float aspect = 0.0f; // 0 = keep source aspect
+	uint32_t out_w = 0, out_h = 0; // filter output size
 	uint64_t frame = 0;
 	ComPtr<ID3D11ShaderResourceView> in_srv;
 	ComPtr<ID3D11RenderTargetView> out_rtv;
@@ -39,6 +43,15 @@ struct rs_filter {
 	bool params_dirty = false;
 	std::vector<std::string> prop_keys; // "p_<name>" keys currently shown in the UI
 };
+
+// Output size: keep the source height, change the width to match the chosen aspect ratio
+static void calc_out(const rs_filter *f, uint32_t w, uint32_t h, uint32_t *ow, uint32_t *oh)
+{
+	*oh = h;
+	*ow = f->aspect > 0.0f ? (uint32_t)(h * f->aspect + 0.5f) : w;
+	if (*ow < 1)
+		*ow = 1;
+}
 
 // ---- Save/restore D3D11 pipeline state around librashader --------------
 // OBS caches D3D11 state and doesn't know librashader changed it, so we put
@@ -251,6 +264,22 @@ static void rs_update(void *data, obs_data_t *s)
 		f->broken = false;
 	}
 
+	float px = (float)obs_data_get_double(s, "pixel_scale");
+	if (px < 1.0f)
+		px = 1.0f;
+	if (px != f->pixel) {
+		f->pixel = px;
+		f->reload = true;
+	}
+
+	float ar = (float)obs_data_get_double(s, "aspect_ratio");
+	if (ar < 0.0f)
+		ar = 0.0f;
+	if (ar != f->aspect) {
+		f->aspect = ar;
+		f->reload = true;
+	}
+
 	// Collect slider values: user-set values, plus defaults for sliders on screen
 	std::map<std::string, float> m;
 	for (obs_data_item_t *it = obs_data_first(s); it; obs_data_item_next(&it)) {
@@ -319,6 +348,41 @@ static obs_properties_t *rs_props(void *data)
 	obs_properties_t *p = obs_properties_create();
 	obs_property_t *pp = obs_properties_add_path(p, "preset", "Preset (.slangp)", OBS_PATH_FILE,
 						     "Slang preset (*.slangp)", nullptr);
+	obs_property_t *ps = obs_properties_add_list(p, "pixel_scale", "Pixel size", OBS_COMBO_TYPE_LIST,
+						     OBS_COMBO_FORMAT_FLOAT);
+	static const struct {
+		const char *name;
+		double value;
+	} sizes[] = {{"x1 (off)", 1.0},
+		     {"x2", 2.0},
+		     {"x2.25 (480p -> 1080p)", 2.25},
+		     {"x3", 3.0},
+		     {"x4", 4.0},
+		     {"x4.5 (240p -> 1080p)", 4.5},
+		     {"x5", 5.0},
+		     {"x5.4 (200p -> 1080p)", 5.4},
+		     {"x6 (240p -> 1440p)", 6.0},
+		     {"x7", 7.0},
+		     {"x7.2 (200p -> 1440p)", 7.2},
+		     {"x8", 8.0},
+		     {"x9 (240p -> 4K)", 9.0},
+		     {"x10", 10.0},
+		     {"x10.8 (200p -> 4K)", 10.8}};
+	for (const auto &e : sizes)
+		obs_property_list_add_float(ps, e.name, e.value);
+
+	obs_property_t *ap = obs_properties_add_list(p, "aspect_ratio", "Aspect ratio", OBS_COMBO_TYPE_LIST,
+						     OBS_COMBO_FORMAT_FLOAT);
+	static const struct {
+		const char *name;
+		double value;
+	} aspects[] = {{"Same as source", 0.0},       {"4:3 (most consoles, CRT TVs)", 4.0 / 3.0},
+		       {"5:4", 5.0 / 4.0},            {"3:2 (Game Boy Advance)", 3.0 / 2.0},
+		       {"16:10", 16.0 / 10.0},        {"16:9", 16.0 / 9.0},
+		       {"21:9", 21.0 / 9.0},          {"8:7 (SNES / NES pixels)", 8.0 / 7.0},
+		       {"10:9 (Game Boy)", 10.0 / 9.0}, {"1:1 (square)", 1.0}};
+	for (const auto &e : aspects)
+		obs_property_list_add_float(ap, e.name, e.value);
 	if (f) {
 		obs_property_set_modified_callback2(pp, preset_modified, f);
 		obs_data_t *settings = obs_source_get_settings(f->src);
@@ -326,6 +390,12 @@ static obs_properties_t *rs_props(void *data)
 		obs_data_release(settings);
 	}
 	return p;
+}
+
+static void rs_defaults(obs_data_t *s)
+{
+	obs_data_set_default_double(s, "pixel_scale", 1.0);
+	obs_data_set_default_double(s, "aspect_ratio", 0.0);
 }
 
 static void *rs_create(obs_data_t *s, obs_source_t *src)
@@ -381,16 +451,25 @@ static bool build(rs_filter *f, uint32_t w, uint32_t h)
 	f->out_tr = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
 	f->w = w;
 	f->h = h;
+	calc_out(f, w, h, &f->out_w, &f->out_h);
+	f->in_w = (uint32_t)(f->out_w / f->pixel + 0.5f);
+	f->in_h = (uint32_t)(f->out_h / f->pixel + 0.5f);
+	if (f->in_w < 1)
+		f->in_w = 1;
+	if (f->in_h < 1)
+		f->in_h = 1;
 	f->frame = 0;
 
 	auto *dev = (ID3D11Device *)gs_get_device_obj();
-	blog(LOG_INFO, "[librashader] build %ux%u", w, h);
+	blog(LOG_INFO, "[librashader] build source %ux%u, output %ux%u, shader input %ux%u", w, h, f->out_w, f->out_h,
+	     f->in_w, f->in_h);
 
-	for (gs_texrender_t *tr : {f->in_tr, f->out_tr}) {
-		gs_texrender_reset(tr);
-		if (gs_texrender_begin(tr, w, h))
-			gs_texrender_end(tr);
-	}
+	gs_texrender_reset(f->in_tr);
+	if (gs_texrender_begin(f->in_tr, f->in_w, f->in_h))
+		gs_texrender_end(f->in_tr);
+	gs_texrender_reset(f->out_tr);
+	if (gs_texrender_begin(f->out_tr, f->out_w, f->out_h))
+		gs_texrender_end(f->out_tr);
 	auto *in_tex = (ID3D11Texture2D *)gs_texture_get_obj(gs_texrender_get_texture(f->in_tr));
 	auto *out_tex = (ID3D11Texture2D *)gs_texture_get_obj(gs_texrender_get_texture(f->out_tr));
 	if (!in_tex || !out_tex) {
@@ -449,7 +528,7 @@ static void rs_render(void *data, gs_effect_t *)
 
 	// 1) Render the source into our input texture
 	gs_texrender_reset(f->in_tr);
-	if (gs_texrender_begin(f->in_tr, w, h)) {
+	if (gs_texrender_begin(f->in_tr, f->in_w, f->in_h)) {
 		vec4 clear;
 		vec4_zero(&clear);
 		gs_clear(GS_CLEAR_COLOR, &clear, 0.0f, 0);
@@ -468,7 +547,7 @@ static void rs_render(void *data, gs_effect_t *)
 
 	apply_params(f);
 
-	libra_viewport_t vp = {0.0f, 0.0f, w, h};
+	libra_viewport_t vp = {0.0f, 0.0f, f->out_w, f->out_h};
 	d3d_saved_state st;
 	st.capture(ctx.Get());
 	bool ok = seh_frame(f, ctx.Get(), f->in_srv.Get(), f->out_rtv.Get(), &vp);
@@ -484,16 +563,24 @@ static void rs_render(void *data, gs_effect_t *)
 	gs_eparam_t *img = gs_effect_get_param_by_name(eff, "image");
 	gs_effect_set_texture(img, gs_texrender_get_texture(f->out_tr));
 	while (gs_effect_loop(eff, "Draw"))
-		gs_draw_sprite(nullptr, 0, w, h);
+		gs_draw_sprite(nullptr, 0, f->out_w, f->out_h);
 }
 
 static uint32_t rs_w(void *d)
 {
-	return obs_source_get_base_width(obs_filter_get_target(((rs_filter *)d)->src));
+	auto *f = (rs_filter *)d;
+	obs_source_t *t = obs_filter_get_target(f->src);
+	uint32_t ow, oh;
+	calc_out(f, obs_source_get_base_width(t), obs_source_get_base_height(t), &ow, &oh);
+	return ow;
 }
 static uint32_t rs_h(void *d)
 {
-	return obs_source_get_base_height(obs_filter_get_target(((rs_filter *)d)->src));
+	auto *f = (rs_filter *)d;
+	obs_source_t *t = obs_filter_get_target(f->src);
+	uint32_t ow, oh;
+	calc_out(f, obs_source_get_base_width(t), obs_source_get_base_height(t), &ow, &oh);
+	return oh;
 }
 
 static obs_source_info rs_info = {};
@@ -519,6 +606,7 @@ bool obs_module_load(void)
 	rs_info.create = rs_create;
 	rs_info.destroy = rs_destroy;
 	rs_info.update = rs_update;
+	rs_info.get_defaults = rs_defaults;
 	rs_info.get_properties = rs_props;
 	rs_info.video_render = rs_render;
 	rs_info.get_width = rs_w;
