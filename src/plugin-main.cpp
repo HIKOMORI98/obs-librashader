@@ -9,6 +9,8 @@
 #include <vector>
 #include <mutex>
 #include <cstring>
+#include <cctype>
+#include <util/platform.h>
 
 #define LIBRA_RUNTIME_D3D11
 #include "librashader_ld.h"
@@ -342,6 +344,127 @@ static bool preset_modified(void *priv, obs_properties_t *props, obs_property_t 
 	return true;
 }
 
+// ---- Saved settings (user presets) ------------------------------------------
+// Stored as small JSON files in OBS's plugin_config folder.
+
+static std::string saves_dir()
+{
+	char *p = obs_module_config_path("presets");
+	std::string d = p ? p : "";
+	bfree(p);
+	return d;
+}
+
+static std::string safe_name(const char *n)
+{
+	std::string r;
+	for (; n && *n; n++) {
+		unsigned char c = (unsigned char)*n;
+		if (c >= 128 || isalnum(c) || c == ' ' || c == '-' || c == '_')
+			r += (char)c;
+		else
+			r += '_';
+	}
+	size_t a = r.find_first_not_of(' ');
+	if (a == std::string::npos)
+		return "";
+	size_t b = r.find_last_not_of(' ');
+	return r.substr(a, b - a + 1);
+}
+
+static bool save_clicked(obs_properties_t *, obs_property_t *, void *priv)
+{
+	auto *f = (rs_filter *)priv;
+	obs_data_t *s = obs_source_get_settings(f->src);
+	std::string name = safe_name(obs_data_get_string(s, "preset_name"));
+	if (name.empty()) {
+		blog(LOG_WARNING, "[librashader] type a name before saving");
+		obs_data_release(s);
+		return false;
+	}
+	obs_data_t *out = obs_data_create();
+	obs_data_set_string(out, "preset", obs_data_get_string(s, "preset"));
+	obs_data_set_double(out, "pixel_scale", obs_data_get_double(s, "pixel_scale"));
+	obs_data_set_double(out, "aspect_ratio", obs_data_get_double(s, "aspect_ratio"));
+	for (const auto &k : f->prop_keys)
+		obs_data_set_double(out, k.c_str(), obs_data_get_double(s, k.c_str()));
+
+	std::string dir = saves_dir();
+	os_mkdirs(dir.c_str());
+	std::string file = dir + "/" + name + ".json";
+	bool ok = obs_data_save_json_safe(out, file.c_str(), "tmp", "bak");
+	blog(LOG_INFO, "[librashader] save '%s': %s", name.c_str(), ok ? "ok" : "FAILED");
+	obs_data_release(out);
+	obs_data_release(s);
+	return true; // refresh the list
+}
+
+static bool load_clicked(obs_properties_t *, obs_property_t *, void *priv)
+{
+	auto *f = (rs_filter *)priv;
+	obs_data_t *s = obs_source_get_settings(f->src);
+	std::string name = obs_data_get_string(s, "saved_preset");
+	if (name.empty()) {
+		obs_data_release(s);
+		return false;
+	}
+	std::string file = saves_dir() + "/" + name + ".json";
+	obs_data_t *loaded = obs_data_create_from_json_file(file.c_str());
+	if (loaded) {
+		// forget slider values from the current preset first
+		std::vector<std::string> stale;
+		for (obs_data_item_t *it = obs_data_first(s); it; obs_data_item_next(&it)) {
+			const char *n = obs_data_item_get_name(it);
+			if (n && strncmp(n, "p_", 2) == 0)
+				stale.push_back(n);
+		}
+		for (const auto &n : stale)
+			obs_data_unset_user_value(s, n.c_str());
+		obs_source_update(f->src, loaded);
+		blog(LOG_INFO, "[librashader] loaded '%s'", name.c_str());
+		obs_data_release(loaded);
+	} else {
+		blog(LOG_WARNING, "[librashader] could not read %s", file.c_str());
+	}
+	obs_data_release(s);
+	return true; // rebuild the sliders
+}
+
+static bool delete_clicked(obs_properties_t *, obs_property_t *, void *priv)
+{
+	auto *f = (rs_filter *)priv;
+	obs_data_t *s = obs_source_get_settings(f->src);
+	std::string name = obs_data_get_string(s, "saved_preset");
+	if (!name.empty()) {
+		std::string file = saves_dir() + "/" + name + ".json";
+		os_unlink(file.c_str());
+		obs_data_set_string(s, "saved_preset", "");
+		blog(LOG_INFO, "[librashader] deleted '%s'", name.c_str());
+	}
+	obs_data_release(s);
+	return true;
+}
+
+static void fill_saved_list(obs_property_t *list)
+{
+	obs_property_list_add_string(list, "(choose one)", "");
+	std::string pat = saves_dir() + "/*.json";
+	os_glob_t *g = nullptr;
+	if (os_glob(pat.c_str(), 0, &g) != 0 || !g)
+		return;
+	for (size_t i = 0; i < g->gl_pathc; i++) {
+		if (g->gl_pathv[i].directory)
+			continue;
+		std::string path = g->gl_pathv[i].path;
+		size_t slash = path.find_last_of("/\\");
+		std::string base = slash == std::string::npos ? path : path.substr(slash + 1);
+		if (base.size() > 5)
+			base.resize(base.size() - 5); // strip ".json"
+		obs_property_list_add_string(list, base.c_str(), base.c_str());
+	}
+	os_globfree(g);
+}
+
 static obs_properties_t *rs_props(void *data)
 {
 	auto *f = (rs_filter *)data;
@@ -384,6 +507,14 @@ static obs_properties_t *rs_props(void *data)
 	for (const auto &e : aspects)
 		obs_property_list_add_float(ap, e.name, e.value);
 	if (f) {
+		obs_properties_add_text(p, "preset_name", "Name for this preset", OBS_TEXT_DEFAULT);
+		obs_properties_add_button2(p, "save_btn", "Save current settings", save_clicked, f);
+		obs_property_t *lp = obs_properties_add_list(p, "saved_preset", "Saved settings", OBS_COMBO_TYPE_LIST,
+							     OBS_COMBO_FORMAT_STRING);
+		fill_saved_list(lp);
+		obs_properties_add_button2(p, "load_btn", "Load selected", load_clicked, f);
+		obs_properties_add_button2(p, "delete_btn", "Delete selected", delete_clicked, f);
+
 		obs_property_set_modified_callback2(pp, preset_modified, f);
 		obs_data_t *settings = obs_source_get_settings(f->src);
 		add_param_props(p, f, f->preset_path.c_str(), settings);
