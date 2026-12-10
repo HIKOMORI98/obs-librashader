@@ -5,6 +5,10 @@
 #include <d3d11.h>
 #include <wrl/client.h>
 #include <string>
+#include <map>
+#include <vector>
+#include <mutex>
+#include <cstring>
 
 #define LIBRA_RUNTIME_D3D11
 #include "librashader_ld.h"
@@ -28,6 +32,12 @@ struct rs_filter {
 	uint64_t frame = 0;
 	ComPtr<ID3D11ShaderResourceView> in_srv;
 	ComPtr<ID3D11RenderTargetView> out_rtv;
+
+	// Preset parameters (sliders)
+	std::mutex mtx;
+	std::map<std::string, float> params; // name -> value
+	bool params_dirty = false;
+	std::vector<std::string> prop_keys; // "p_<name>" keys currently shown in the UI
 };
 
 // ---- Save/restore D3D11 pipeline state around librashader --------------
@@ -174,6 +184,46 @@ static bool seh_frame(rs_filter *f, ID3D11DeviceContext *ctx, ID3D11ShaderResour
 	}
 }
 
+static bool seh_set_param(rs_filter *f, const char *name, float value)
+{
+	__try {
+		return g_libra.d3d11_filter_chain_set_param(&f->chain, name, value) == NULL;
+	} __except (EXCEPTION_EXECUTE_HANDLER) {
+		blog(LOG_ERROR, "[librashader] CRASH caught while setting a parameter");
+		return false;
+	}
+}
+
+// Loads a preset just to read its parameter list. Caller must call seh_free_params.
+static bool seh_get_params(const char *path, libra_shader_preset_t *preset, libra_preset_param_list_t *list)
+{
+	__try {
+		if (g_libra.preset_create(path, preset) != NULL) {
+			*preset = nullptr;
+			return false;
+		}
+		if (g_libra.preset_get_runtime_params(preset, list) != NULL) {
+			g_libra.preset_free(preset);
+			*preset = nullptr;
+			return false;
+		}
+		return true;
+	} __except (EXCEPTION_EXECUTE_HANDLER) {
+		blog(LOG_ERROR, "[librashader] CRASH caught while reading preset parameters");
+		return false;
+	}
+}
+
+static void seh_free_params(libra_shader_preset_t *preset, libra_preset_param_list_t list)
+{
+	__try {
+		g_libra.preset_free_runtime_params(list);
+		g_libra.preset_free(preset);
+	} __except (EXCEPTION_EXECUTE_HANDLER) {
+		blog(LOG_ERROR, "[librashader] CRASH caught while freeing parameters");
+	}
+}
+
 // --------------------------------------------------------------------------
 
 static void free_chain(rs_filter *f)
@@ -194,15 +244,87 @@ static const char *rs_name(void *)
 static void rs_update(void *data, obs_data_t *s)
 {
 	auto *f = (rs_filter *)data;
-	f->preset_path = obs_data_get_string(s, "preset");
-	f->reload = true;
-	f->broken = false;
+	std::string np = obs_data_get_string(s, "preset");
+	if (np != f->preset_path) {
+		f->preset_path = np;
+		f->reload = true;
+		f->broken = false;
+	}
+
+	// Collect slider values: user-set values, plus defaults for sliders on screen
+	std::map<std::string, float> m;
+	for (obs_data_item_t *it = obs_data_first(s); it; obs_data_item_next(&it)) {
+		const char *n = obs_data_item_get_name(it);
+		if (n && strncmp(n, "p_", 2) == 0)
+			m[n + 2] = (float)obs_data_item_get_double(it);
+	}
+	std::lock_guard<std::mutex> lk(f->mtx);
+	for (const auto &k : f->prop_keys) {
+		std::string name = k.substr(2);
+		if (m.find(name) == m.end())
+			m[name] = (float)obs_data_get_double(s, k.c_str());
+	}
+	f->params = m;
+	f->params_dirty = true;
 }
 
-static obs_properties_t *rs_props(void *)
+// Add one slider per preset parameter
+static void add_param_props(obs_properties_t *props, rs_filter *f, const char *path, obs_data_t *settings)
 {
+	for (const auto &k : f->prop_keys)
+		obs_properties_remove_by_name(props, k.c_str());
+	f->prop_keys.clear();
+	if (!path || !*path)
+		return;
+
+	libra_shader_preset_t preset = nullptr;
+	libra_preset_param_list_t list = {};
+	if (!seh_get_params(path, &preset, &list))
+		return;
+
+	for (uint64_t i = 0; i < list.length; i++) {
+		const libra_preset_param_t &p = list.parameters[i];
+		if (!p.name || p.maximum <= p.minimum)
+			continue;
+		std::string key = std::string("p_") + p.name;
+		double step = p.step > 0.0f ? p.step : (p.maximum - p.minimum) / 100.0;
+		const char *label = (p.description && *p.description) ? p.description : p.name;
+		obs_properties_add_float_slider(props, key.c_str(), label, p.minimum, p.maximum, step);
+		obs_data_set_default_double(settings, key.c_str(), p.initial);
+		f->prop_keys.push_back(key);
+	}
+	blog(LOG_INFO, "[librashader] %zu parameters found", f->prop_keys.size());
+	seh_free_params(&preset, list);
+}
+
+static bool preset_modified(void *priv, obs_properties_t *props, obs_property_t *, obs_data_t *settings)
+{
+	auto *f = (rs_filter *)priv;
+	// Forget slider values saved for the previous preset
+	std::vector<std::string> stale;
+	for (obs_data_item_t *it = obs_data_first(settings); it; obs_data_item_next(&it)) {
+		const char *n = obs_data_item_get_name(it);
+		if (n && strncmp(n, "p_", 2) == 0)
+			stale.push_back(n);
+	}
+	for (const auto &n : stale)
+		obs_data_unset_user_value(settings, n.c_str());
+	add_param_props(props, f, obs_data_get_string(settings, "preset"), settings);
+	return true;
+}
+
+static obs_properties_t *rs_props(void *data)
+{
+	auto *f = (rs_filter *)data;
 	obs_properties_t *p = obs_properties_create();
-	obs_properties_add_path(p, "preset", "Preset (.slangp)", OBS_PATH_FILE, "Slang preset (*.slangp)", nullptr);
+	obs_property_t *pp = obs_properties_add_path(p, "preset", "Preset (.slangp)", OBS_PATH_FILE,
+						     "Slang preset (*.slangp)", nullptr);
+	if (f) {
+		obs_property_set_modified_callback2(pp, preset_modified, f);
+		obs_data_t *settings = obs_source_get_settings(f->src);
+		add_param_props(p, f, f->preset_path.c_str(), settings);
+		obs_data_release(settings);
+	}
 	return p;
 }
 
@@ -232,6 +354,20 @@ static bool make_srv(ID3D11Device *dev, ID3D11Texture2D *tex, ID3D11ShaderResour
 	d.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
 	d.Texture2D.MipLevels = 1;
 	return SUCCEEDED(dev->CreateShaderResourceView(tex, &d, out));
+}
+
+static void apply_params(rs_filter *f)
+{
+	std::map<std::string, float> copy;
+	{
+		std::lock_guard<std::mutex> lk(f->mtx);
+		if (!f->params_dirty)
+			return;
+		copy = f->params;
+		f->params_dirty = false;
+	}
+	for (const auto &kv : copy)
+		seh_set_param(f, kv.first.c_str(), kv.second);
 }
 
 static bool build(rs_filter *f, uint32_t w, uint32_t h)
@@ -279,7 +415,12 @@ static bool build(rs_filter *f, uint32_t w, uint32_t h)
 
 	if (f->preset_path.empty())
 		return false;
-	return seh_create_chain(f, dev, f->preset_path.c_str());
+	bool ok = seh_create_chain(f, dev, f->preset_path.c_str());
+	if (ok) {
+		std::lock_guard<std::mutex> lk(f->mtx);
+		f->params_dirty = true;
+	}
+	return ok;
 }
 
 static void rs_render(void *data, gs_effect_t *)
@@ -324,6 +465,8 @@ static void rs_render(void *data, gs_effect_t *)
 	// 2) Run the shader chain, saving and restoring OBS's D3D11 state around it
 	ComPtr<ID3D11DeviceContext> ctx;
 	dev->GetImmediateContext(ctx.GetAddressOf());
+
+	apply_params(f);
 
 	libra_viewport_t vp = {0.0f, 0.0f, w, h};
 	d3d_saved_state st;
@@ -383,4 +526,3 @@ bool obs_module_load(void)
 	obs_register_source(&rs_info);
 	return true;
 }
-
